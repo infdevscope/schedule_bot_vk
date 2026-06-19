@@ -8,10 +8,13 @@ import vk_api
 from vk_api.longpoll import VkLongPoll, VkEventType
 from vk_api.keyboard import VkKeyboard, VkKeyboardColor
 from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
 
-from convert_schedule import discover_groups, get_schedule_text
+from convert_schedule import discover_groups, get_cached_schedule_text as get_schedule_text
+from convert_schedule import clear_cache_for_group
 
 load_dotenv()
 
@@ -29,9 +32,14 @@ MAX_ALL_REQUESTS_PER_DAY = 10
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
-scheduler = BackgroundScheduler()
 
-# ---------- База данных ----------
+jobstores = {
+    'default': SQLAlchemyJobStore(url='sqlite:///jobs.sqlite')
+}
+scheduler = BackgroundScheduler(jobstores=jobstores)
+
+_vk = None
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -95,7 +103,6 @@ def get_subscribers_by_group(group_name):
     conn.close()
     return [r[0] for r in rows]
 
-# ---------- Лимит запросов ----------
 def can_request_all(user_id):
     today = date.today().isoformat()
     conn = sqlite3.connect(DB_PATH)
@@ -113,7 +120,6 @@ def log_request_all(user_id):
     conn.commit()
     conn.close()
 
-# ---------- Отправка сообщений ----------
 def send_text(vk, user_id, text, keyboard=None):
     try:
         params = {"user_id": user_id, "message": text, "random_id": 0, "from_group": 1, "group_id": GROUP_ID}
@@ -123,9 +129,7 @@ def send_text(vk, user_id, text, keyboard=None):
     except Exception as e:
         logger.error(f"Ошибка отправки текста: {e}")
 
-# ---------- Массовые рассылки для админа ----------
 def send_to_subscribers(vk, group_name, message):
-    """Отправляет сообщение всем подписчикам указанной группы"""
     subscribers = get_subscribers_by_group(group_name)
     if not subscribers:
         return False, f"Нет подписчиков у группы {group_name}"
@@ -139,7 +143,6 @@ def send_to_subscribers(vk, group_name, message):
     return True, f"Сообщение отправлено {success_count} из {len(subscribers)} подписчикам группы {group_name}"
 
 def send_schedule_update(vk, group_name):
-    """Отправляет расписание на сегодня всем подписчикам группы"""
     subscribers = get_subscribers_by_group(group_name)
     if not subscribers:
         return False, f"Нет подписчиков у группы {group_name}"
@@ -153,8 +156,8 @@ def send_schedule_update(vk, group_name):
             logger.error(f"Не удалось отправить расписание пользователю {uid}: {e}")
     return True, f"Расписание отправлено {success_count} из {len(subscribers)} подписчикам группы {group_name}"
 
-# ---------- Ежедневная рассылка ----------
-def daily_job_for_user(vk, user_id):
+def daily_job_for_user(user_id):
+    global _vk
     group_str = get_user_group(user_id)
     if not group_str:
         remove_user_job(user_id)
@@ -162,14 +165,16 @@ def daily_job_for_user(vk, user_id):
     try:
         group_num = int(group_str)
     except ValueError:
-        send_text(vk, user_id, f"❌ Ошибка: некорректный номер группы {group_str}")
+        send_text(_vk, user_id, f"❌ Ошибка: некорректный номер группы {group_str}")
         return
+
     groups = discover_groups(SCHEDULE_FOLDER)
     if group_num not in groups:
-        send_text(vk, user_id, f"❌ Группа {group_str} больше не существует. Отпишитесь и подпишитесь заново.")
+        send_text(_vk, user_id, f"❌ Группа {group_str} больше не существует. Отпишитесь и подпишитесь заново.")
         return
+
     filepath, _ = groups[group_num]
-    
+
     def md5(fpath):
         import hashlib
         hash_md5 = hashlib.md5()
@@ -177,42 +182,55 @@ def daily_job_for_user(vk, user_id):
             for chunk in iter(lambda: f.read(4096), b""):
                 hash_md5.update(chunk)
         return hash_md5.hexdigest()
-    
+
     state = {}
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r") as f:
             state = json.load(f)
+
     last_hash = state.get(group_str, "")
     current_hash = md5(filepath)
-    
+
     if current_hash != last_hash:
         text = get_schedule_text(group_str, datetime.now(), SCHEDULE_FOLDER)
-        send_text(vk, user_id, text)
+        send_text(_vk, user_id, text)
         state[group_str] = current_hash
         with open(STATE_FILE, "w") as f:
             json.dump(state, f)
+        clear_cache_for_group(group_str)
     else:
-        send_text(vk, user_id, f"📌 Ваша группа {group_str}: на данный момент изменений в расписании нет.")
+        send_text(_vk, user_id, f"📌 Ваша группа {group_str}: на данный момент изменений в расписании нет.")
 
-def schedule_user_job(vk, user_id):
+def schedule_user_job(user_id):
     notify_time = get_user_notify_time(user_id)
     job_id = f"user_{user_id}"
-    if scheduler.get_job(job_id):
+    try:
         scheduler.remove_job(job_id)
+    except JobLookupError:
+        pass
     h, m = map(int, notify_time.split(":"))
-    scheduler.add_job(daily_job_for_user, 'cron', hour=h, minute=m, args=[vk, user_id], id=job_id, replace_existing=True)
+    scheduler.add_job(daily_job_for_user, 'cron', hour=h, minute=m, args=[user_id], id=job_id, replace_existing=True)
     logger.info(f"Задача для {user_id} на {notify_time} (группа {get_user_group(user_id)})")
 
 def remove_user_job(user_id):
     job_id = f"user_{user_id}"
-    if scheduler.get_job(job_id):
+    try:
         scheduler.remove_job(job_id)
+    except JobLookupError:
+        pass
 
-def reschedule_all_users(vk):
-    for uid, _ in get_all_subscribed_users():
-        schedule_user_job(vk, uid)
+def restore_jobs_from_db():
+    for user_id, group_name in get_all_subscribed_users():
+        notify_time = get_user_notify_time(user_id)
+        job_id = f"user_{user_id}"
+        try:
+            scheduler.remove_job(job_id)
+        except JobLookupError:
+            pass
+        h, m = map(int, notify_time.split(":"))
+        scheduler.add_job(daily_job_for_user, 'cron', hour=h, minute=m, args=[user_id], id=job_id, replace_existing=True)
+        logger.info(f"Восстановлена задача для {user_id} на {notify_time} (группа {group_name})")
 
-# ---------- Клавиатуры ----------
 def get_all_groups_list():
     groups = discover_groups(SCHEDULE_FOLDER)
     return sorted(groups.keys())
@@ -220,9 +238,11 @@ def get_all_groups_list():
 def get_main_keyboard(admin=False):
     kb = VkKeyboard(one_time=False)
     kb.add_button("📁 Все расписания на сегодня", color=VkKeyboardColor.PRIMARY)
+    kb.add_line()
     kb.add_button("👨‍🎓 Моя группа", color=VkKeyboardColor.POSITIVE)
     kb.add_line()
     kb.add_button("⚙ Настройки", color=VkKeyboardColor.SECONDARY)
+    kb.add_line()
     kb.add_button("❓ Как работает бот", color=VkKeyboardColor.SECONDARY)
     kb.add_line()
     kb.add_button("📅 Тип недели", color=VkKeyboardColor.SECONDARY)
@@ -234,16 +254,20 @@ def get_main_keyboard(admin=False):
 def get_my_group_keyboard():
     kb = VkKeyboard(one_time=True)
     kb.add_button("📅 На сегодня", color=VkKeyboardColor.PRIMARY)
+    kb.add_line()
     kb.add_button("📆 На завтра", color=VkKeyboardColor.PRIMARY)
     kb.add_line()
     kb.add_button("🗓 На неделю", color=VkKeyboardColor.PRIMARY)
+    kb.add_line()
     kb.add_button("🔙 Главное меню", color=VkKeyboardColor.SECONDARY)
     return kb
 
 def get_settings_keyboard():
     kb = VkKeyboard(one_time=False)
     kb.add_button("⏰ Время рассылки", color=VkKeyboardColor.PRIMARY)
+    kb.add_line()
     kb.add_button("✏️ Изменить группу", color=VkKeyboardColor.PRIMARY)
+    kb.add_line()
     kb.add_button("🚫 Отписаться от моей группы", color=VkKeyboardColor.NEGATIVE)
     kb.add_line()
     kb.add_button("🔙 Главное меню", color=VkKeyboardColor.SECONDARY)
@@ -288,15 +312,15 @@ def get_confirmation_keyboard(group_name):
 def get_instruction_text():
     return (
         "📌 Как работает бот\n\n"
-        "🔹 Все расписания на сегодня – отправить расписание на текущий день для всех групп (не чаще 10 раз в сутки).\n"
-        "🔹 Моя группа – после подписки можно получить расписание своей группы на сегодня, завтра или неделю.\n"
-        "🔹 Настройки – изменить время ежедневной рассылки, сменить группу или отписаться.\n"
-        "🔹 Тип недели – посмотреть все недели числителя и знаменателя на 2025-2026 учебный год.\n\n"
-        "⏰ Каждый день в ваше личное время приходит уведомление с расписанием (если файлы Excel не менялись – придёт сообщение «изменений нет»).\n\n"
+        " • Все расписания на сегодня – отправить расписание на текущий день для всех групп (не чаще 10 раз в сутки).\n"
+        " • Моя группа – после подписки можно получить расписание своей группы на сегодня, завтра или неделю.\n"
+        " • Настройки – изменить время ежедневной рассылки, сменить группу или отписаться.\n"
+        " • Тип недели – посмотреть все недели числителя и знаменателя на 2025-2026 учебный год.\n\n"
+        " - Каждый день в ваше личное время приходит уведомление с расписанием (если файлы Excel не менялись – придёт сообщение «изменений нет»).\n\n"
         "📂 Для корректной работы бота:\n"
-        "• Excel-файлы должны лежать в папке schedules с именами вида 125-126.xlsx.\n"
-        "• В каждом файле должен быть запущен макрос, создающий листы Расписание_125, Расписание_126 и т.д.\n"
-        "• После обновления расписания достаточно перезапустить макрос – бот сам заметит изменения."
+        " - Excel-файлы должны лежать в папке schedules с именами вида 125-126.xlsx.\n"
+        " - В каждом файле должен быть запущен макрос, создающий листы Расписание_125, Расписание_126 и т.д.\n"
+        " - После обновления расписания достаточно перезапустить макрос – бот сам заметит изменения."
     )
 
 def get_admin_instruction_text():
@@ -312,10 +336,10 @@ def get_admin_instruction_text():
         "  VK_ADMIN_ID – ваш VK ID\n\n"
         "• Файл weeks.json содержит периоды числителя и знаменателя.\n"
         "• Ежедневная рассылка проверяет изменения в Excel-файлах по хешу MD5.\n"
-        "• База данных subscriptions.db хранит подписки и настройки пользователей."
+        "• База данных subscriptions.db хранит подписки и настройки пользователей.\n"
+        "• Задачи планировщика сохраняются в jobs.sqlite – после перезапуска бота рассылка не сбивается."
     )
 
-# ---------- Основная логика ----------
 change_group_temp = {}
 
 def handle_user_command(vk, event):
@@ -324,9 +348,7 @@ def handle_user_command(vk, event):
     user_id = event.user_id
     is_admin = (user_id == ADMIN_ID)
 
-    # ----- Административные команды -----
     if is_admin and msg.lower().startswith("!отправить группе "):
-        # Формат: !отправить группе 125 Текст сообщения
         parts = msg.split(maxsplit=2)
         if len(parts) < 3:
             send_text(vk, user_id, "❌ Формат: !отправить группе <номер группы> <текст сообщения>", keyboard=get_main_keyboard(True))
@@ -347,7 +369,6 @@ def handle_user_command(vk, event):
         return
 
     if is_admin and msg.lower().startswith("!изменения "):
-        # Формат: !изменения 125
         parts = msg.split(maxsplit=1)
         if len(parts) < 2:
             send_text(vk, user_id, "❌ Формат: !изменения <номер группы>", keyboard=get_main_keyboard(True))
@@ -366,7 +387,6 @@ def handle_user_command(vk, event):
         send_text(vk, user_id, result_msg, keyboard=get_main_keyboard(True))
         return
 
-    # ----- Пользовательские команды -----
     if msg.lower() in ["начать", "start", "привет"]:
         send_text(vk, user_id, get_instruction_text(), keyboard=get_main_keyboard(is_admin))
         group = get_user_group(user_id)
@@ -441,7 +461,6 @@ def handle_user_command(vk, event):
         except Exception as e:
             send_text(vk, user_id, "❌ Не удалось загрузить данные о неделях.")
             return
-
         lines = ["📅 Типы недель на 2025-2026 учебный год:"]
         for w in weeks:
             start = w["start"]
@@ -504,13 +523,14 @@ def handle_user_command(vk, event):
             return
         try:
             h, m = map(int, new_time.split(":"))
-            if not (0 <= h <= 23 and 0 <= m <= 59): raise ValueError
+            if not (0 <= h <= 23 and 0 <= m <= 59):
+                raise ValueError
         except:
             send_text(vk, user_id, "❌ Неверный формат. Используйте ЧЧ:ММ", keyboard=get_time_keyboard())
             return
         set_user_notify_time(user_id, new_time)
         if get_user_group(user_id):
-            schedule_user_job(vk, user_id)
+            schedule_user_job(user_id)
         send_text(vk, user_id, f"✅ Время изменено на {new_time}.", keyboard=get_settings_keyboard())
         return
 
@@ -549,7 +569,7 @@ def handle_user_command(vk, event):
             change_group_temp.pop(user_id, None)
             return
         add_subscription(user_id, new_group_str)
-        schedule_user_job(vk, user_id)
+        schedule_user_job(user_id)
         send_text(vk, user_id, f"✅ Вы подписаны на {new_group_str}.", keyboard=get_main_keyboard(is_admin))
         text = get_schedule_text(new_group_str, datetime.now(), SCHEDULE_FOLDER)
         send_text(vk, user_id, text)
@@ -572,7 +592,7 @@ def handle_user_command(vk, event):
             send_text(vk, user_id, f"⚠️ Группа {group} не найдена.", keyboard=get_main_keyboard(is_admin))
             return
         add_subscription(user_id, group)
-        schedule_user_job(vk, user_id)
+        schedule_user_job(user_id)
         send_text(vk, user_id, f"✅ Вы подписаны на {group}.", keyboard=get_main_keyboard(is_admin))
         text = get_schedule_text(group, datetime.now(), SCHEDULE_FOLDER)
         send_text(vk, user_id, text)
@@ -584,18 +604,20 @@ def handle_user_command(vk, event):
 
     send_text(vk, user_id, "Пожалуйста, используйте кнопки меню.", keyboard=get_main_keyboard(is_admin))
 
-# ---------- Запуск ----------
 def main():
+    global _vk
     init_db()
     os.makedirs(SCHEDULE_FOLDER, exist_ok=True)
 
     vk_session = vk_api.VkApi(token=TOKEN)
     vk = vk_session.get_api()
+    _vk = vk
+
     longpoll = VkLongPoll(vk_session, group_id=GROUP_ID)
 
     scheduler.start()
-    reschedule_all_users(vk)
-    logger.info("Бот запущен. Используйте кнопки меню.")
+    restore_jobs_from_db()
+    logger.info("Бот запущен. Используйте кнопки меню. Задачи планировщика восстановлены.")
 
     try:
         for event in longpoll.listen():

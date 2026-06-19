@@ -1,8 +1,9 @@
 import os
 import re
 import json
-import openpyxl
+import hashlib
 from datetime import datetime, timedelta
+import openpyxl
 
 PAIR_TIMES = {
     1: "08:20-09:55",
@@ -14,17 +15,55 @@ PAIR_TIMES = {
 }
 
 SUBJECT_TEACHER_MAP = {
-    "Обработка данных в прикладных программах": "Югова Н.В.,доцент",
-    "ДПВ. Системы управления технолог-им процессом": "Кощеев Г.В.,ст.преп",
-    "ДПВ. Основы разработки мобильных приложений": "Касаткин К.А.,ст.преп",
+    "Обработка данных в прикладных программах": "Югова Н.Л.,доцент",
     "Основы разработки мобильных приложений": "Касаткин К.А.,ст.преп",
-    "Администр-ние операционных систем": "Юферев И.Ю.,преп",
     "Администрирование операционных систем": "Юферев И.Ю.,преп",
     "Метрология, стандартизация, сертификация технической документации": "Дюкина Н.Г.,доцент",
-    "Программирование в 1С": "Жабко А.С., преп",
     "Компьютерное моделирование": "Казаринов А.С.,проф",
     "Системы управления технологическим процессом": "Кощеев Г.В.,ст.преп"
 }
+
+_schedule_cache = {}
+MAX_CACHE_SIZE = 100
+
+def _get_file_hash(filepath: str) -> str:
+    hash_md5 = hashlib.md5()
+    with open(filepath, "rb") as f:
+        for chunk in iter(lambda: f.read(4096), b""):
+            hash_md5.update(chunk)
+    return hash_md5.hexdigest()
+
+def get_cached_schedule_text(group_name: str, target_date: datetime, schedule_folder: str) -> str:
+    try:
+        group_num = int(group_name)
+    except ValueError:
+        return f"❌ Некорректный номер группы: {group_name}"
+
+    groups = discover_groups(schedule_folder)
+    if group_num not in groups:
+        return f"❌ Группа {group_name} не найдена в расписании."
+
+    filepath, _ = groups[group_num]
+    file_hash = _get_file_hash(filepath)
+    cache_key = f"{group_name}_{target_date.strftime('%Y%m%d')}_{file_hash}"
+
+    if cache_key in _schedule_cache:
+        return _schedule_cache[cache_key]
+
+    result = get_schedule_text(group_name, target_date, schedule_folder)
+
+    if len(_schedule_cache) >= MAX_CACHE_SIZE:
+        keys_to_remove = list(_schedule_cache.keys())[:MAX_CACHE_SIZE // 3]
+        for k in keys_to_remove:
+            del _schedule_cache[k]
+
+    _schedule_cache[cache_key] = result
+    return result
+
+def clear_cache_for_group(group_name: str):
+    keys_to_clear = [k for k in _schedule_cache.keys() if k.startswith(f"{group_name}_")]
+    for k in keys_to_clear:
+        del _schedule_cache[k]
 
 def load_weeks_schedule(weeks_file="weeks.json"):
     if not os.path.exists(weeks_file):
@@ -65,15 +104,6 @@ def discover_groups(schedule_folder: str) -> dict:
     return groups
 
 def get_lessons_for_day(ws, target_day):
-    """
-    Собирает расписание для указанного дня из плоского листа Расписание_XXX.
-    Логика: идём по строкам, игнорируя пустые дни. Если встречаем строку,
-    которая не начинается с '|' и не содержит явного разделителя в начале,
-    считаем её названием предмета и запоминаем её номер пары (корректный).
-    Затем прибавляем последующие строки, которые начинаются с '|' (преподаватель/аудитория),
-    пока не встретим новую строку-предмет или новый день.
-    Возвращает словарь {номер_пары: объединённая_информация}.
-    """
     rows = []
     for row in ws.iter_rows(min_row=1, values_only=True):
         day = row[0]
@@ -83,7 +113,6 @@ def get_lessons_for_day(ws, target_day):
         info_raw = row[2] if len(row) > 2 else ""
         if not info_raw:
             continue
-        # Пытаемся извлечь номер пары, но только для информационных целей (он может быть некорректным)
         try:
             pair_num = int(pair_raw) if pair_raw is not None and str(pair_raw).isdigit() else None
         except:
@@ -94,9 +123,7 @@ def get_lessons_for_day(ws, target_day):
     i = 0
     while i < len(rows):
         pair_num, info = rows[i]
-        # Если строка не начинается с '|' — это предмет
         if not info.startswith('|'):
-            # Это начало новой пары. Используем номер пары из этой строки, если он есть и корректен.
             if pair_num is None or pair_num not in range(1, 7):
                 i += 1
                 continue
@@ -105,19 +132,17 @@ def get_lessons_for_day(ws, target_day):
             while j < len(rows):
                 next_pair, next_info = rows[j]
                 if next_info.startswith('|'):
-                    subject += next_info   # добавляем как есть (уже включает '|' в начале)
+                    subject += next_info
                     j += 1
                 else:
                     break
             lessons[pair_num] = subject
             i = j
         else:
-            # Строка с '|' без предшествующего предмета? Пропускаем.
             i += 1
     return lessons
 
 def merge_info(info_self, info_other):
-    """Если у своей группы нет аудитории, взять её из соседней группы"""
     if not info_self:
         return ""
     parts_self = [p.strip() for p in str(info_self).split("|") if p.strip()]
@@ -141,17 +166,18 @@ def is_teacher(value: str) -> bool:
         return True
     return False
 
-def format_lesson(info: str) -> str:
-    """Преобразует строку вида 'предмет | преподаватель | ауд' в читаемый вид"""
+def format_lesson(info: str):
     if not info or not isinstance(info, str):
-        return "—"
-    # Удаляем мусор: номера пар, даты, лишние пробелы
+        return None
     info = re.sub(r'\d+\s+пара\s*', '', info)
-    info = re.sub(r'\b\d{2}\.\d{2}\b', '', info)      # даты 16.03
+    info = re.sub(r'\b\d{2}\.\d{2}\b', '', info)
     info = re.sub(r'\s+', ' ', info).strip()
-    # Удаляем запятые в конце
     info = re.sub(r',\s*$', '', info)
-    # Разделяем по '|', если есть
+
+    info = re.sub(r'\bДПВ\.?\s*', '', info, flags=re.IGNORECASE)
+    info = re.sub(r'\bДПВ\b', '', info, flags=re.IGNORECASE)
+    info = info.strip()
+
     if '|' in info:
         parts = [p.strip() for p in info.split('|') if p.strip()]
     else:
@@ -178,9 +204,8 @@ def format_lesson(info: str) -> str:
         teacher = None
 
     if subject is None:
-        return "—"
+        return None
 
-    # Подстановка преподавателя по словарю
     if subject in SUBJECT_TEACHER_MAP:
         teacher = SUBJECT_TEACHER_MAP[subject]
     elif subject and not teacher:
@@ -189,14 +214,19 @@ def format_lesson(info: str) -> str:
                 teacher = val
                 break
 
+    result = None
     if teacher and room:
-        return f"{subject} — {teacher}, ауд. {room}"
+        result = f"{subject} — {teacher}, ауд. {room}"
     elif teacher:
-        return f"{subject} — {teacher}"
+        result = f"{subject} — {teacher}"
     elif room:
-        return f"{subject} (ауд. {room})"
+        result = f"{subject} (ауд. {room})"
     else:
-        return subject
+        result = subject
+
+    if not result or result.strip() == "" or result.strip() == "—":
+        return None
+    return result
 
 def get_schedule_text(group_name: str, target_date: datetime, schedule_folder: str) -> str:
     try:
@@ -210,7 +240,6 @@ def get_schedule_text(group_name: str, target_date: datetime, schedule_folder: s
 
     filepath, own_sheet_name = groups[group_num]
 
-    # Находим соседнюю группу в том же файле
     paired_group_num = None
     for g, (fp, sheet) in groups.items():
         if fp == filepath and g != group_num:
@@ -233,11 +262,8 @@ def get_schedule_text(group_name: str, target_date: datetime, schedule_folder: s
     day_ru = get_weekday_ru(target_date)
     day_short = {
         'Понедельник': 'ПН', 'Вторник': 'ВТ', 'Среда': 'СР',
-        'Четверг': 'ЧТ', 'Пятница': 'ПТ', 'Суббота': 'СБ', 'Воскресенье': 'ВС'
+        'Четверг': 'ЧТ', 'Пятница': 'ПТ', 'Суббота': 'СБ'
     }.get(day_ru, day_ru)
-
-    if day_ru == "Воскресенье":
-        return ""
 
     own_lessons = get_lessons_for_day(own_ws, day_ru)
     other_lessons = get_lessons_for_day(paired_ws, day_ru) if paired_ws else {}
@@ -252,13 +278,23 @@ def get_schedule_text(group_name: str, target_date: datetime, schedule_folder: s
 
     wb.close()
 
-    # Убрано определение типа недели
-    lines = [f"📅 Расписание группы {group_name} на {target_date.strftime('%d.%m.%Y')} {day_short}:"]
+    header = f"📅 {group_name} / {target_date.strftime('%d.%m.%Y')} / {day_short}"
+    pairs_to_show = []
     for pair in range(1, 7):
-        time_range = PAIR_TIMES.get(pair, "")
         if pair in final_lessons:
+            time_range = PAIR_TIMES.get(pair, "")
+            left_part = f"{pair}: {time_range} "
             formatted = format_lesson(final_lessons[pair])
-            lines.append(f"{pair} пара: {time_range} | {formatted}")
-        else:
-            lines.append(f"{pair} пара: {time_range} | —")
+            if formatted:  
+                pairs_to_show.append((left_part, formatted))
+
+    if not pairs_to_show:
+        return f"{header} – Пар нет"
+
+    max_left_len = max(len(left) for left, _ in pairs_to_show)
+    lines = [header]
+    for left_part, formatted in pairs_to_show:
+        padded_left = left_part.ljust(max_left_len)
+        lines.append(f"{padded_left}| {formatted}")
+
     return "\n".join(lines)
